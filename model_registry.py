@@ -9,6 +9,10 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from openai import OpenAI
+from vendors.open_router import OpenRouterModelFilter
+from vendors.groq import fetch_groq_models
+from vendors.ollama import fetch_ollama_models
+
 
 load_dotenv()
 
@@ -17,6 +21,7 @@ QualityTier = Literal["high", "medium", "low"]
 
 @dataclass(frozen=True)
 class ModelConfig:
+    """Configuration for a registered LLM model including provider, costs, latency, and quality tier."""
     provider_name: str
     model_id: str
     cost_per_input_token: Optional[float]
@@ -27,6 +32,7 @@ class ModelConfig:
 
 @dataclass
 class Response:
+    """Response from an LLM model including output text, token usage, latency, and cost."""
     output_text: str
     input_tokens: int
     output_tokens: int
@@ -44,10 +50,41 @@ def fetch_openai_compatible_models(
 ) -> list[str]:
     """Fetch available models from OpenAI-compatible APIs."""
     try:
+        # OpenRouter uses a different API structure
+        if provider_name == "openrouter":
+            model_filter = OpenRouterModelFilter(api_key)
+            models = model_filter.get_models()
+            print(f"OpenRouter models: {len(models)} found")
+            return [model["id"] for model in models]
+        
+        if provider_name == "groq":
+            models = fetch_groq_models()
+            print(f"Groq models: {len(models)} found")
+            return [model["id"] for model in models]
+        
+        # For other OpenAI-compatible providers (OpenAI, Mistral, NVIDIA)
         client = OpenAI(api_key=api_key, base_url=base_url)
         models = client.models.list()
-        return [model.id for model in models.data]
-    except Exception:
+        print(f"{provider_name} models: {len(models.data)} found")
+
+        # Filter out non-chat models (embeddings, tts, whisper, moderation, classification)
+        # NVIDIA classification models require single user message (no system prompt)
+        excluded_patterns = [
+            "embedding", "tts", "whisper", "moderation", "classification"
+        ]
+
+        result = []
+        for model in models.data:
+            model_id = model.id.lower()
+            # Skip models that match excluded patterns
+            if any(pattern in model_id for pattern in excluded_patterns):
+                continue
+            result.append(model.id)
+
+        print(f"{provider_name} chat models: {len(result)} found")
+        return result
+    except Exception as e:
+        print(f"Error fetching models for {provider_name}: {e}")
         return []
 
 
@@ -57,18 +94,6 @@ def fetch_gemini_models(api_key: str) -> list[str]:
         client = genai.Client(api_key=api_key)
         models = client.models.list()
         return [model.name for model in models]
-    except Exception:
-        return []
-
-
-def fetch_ollama_models(host: str, api_key: str) -> list[str]:
-    """Fetch available models from Ollama."""
-    try:
-        client = ollama.Client(host=host,headers={
-            'Authorization': f'Bearer {api_key}'
-        })
-        models = client.list()
-        return [model["model"] for model in models.get("models", [])]
     except Exception:
         return []
 
@@ -102,7 +127,8 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
             provider_name="groq",
         )
         for model_id in groq_models:
-            registry[f"groq-{model_id.replace('/', '-')}"] = ModelConfig(
+            #registry[f"groq-{model_id.replace('/', '-')}"] = ModelConfig(
+            registry[model_id] = ModelConfig(
                 provider_name="groq",
                 model_id=model_id,
                 cost_per_input_token=None,
@@ -119,7 +145,8 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
             provider_name="openrouter",
         )
         for model_id in openrouter_models:
-            registry[f"openrouter-{model_id.replace('/', '-')}"] = ModelConfig(
+            #registry[f"openrouter-{model_id.replace('/', '-')}"] = ModelConfig(
+            registry[model_id] = ModelConfig(
                 provider_name="openrouter",
                 model_id=model_id,
                 cost_per_input_token=None,
@@ -136,7 +163,8 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
             provider_name="mistral",
         )
         for model_id in mistral_models:
-            registry[f"mistral-{model_id.replace('/', '-')}"] = ModelConfig(
+            #registry[f"mistral-{model_id.replace('/', '-')}"] = ModelConfig(
+            registry[model_id] = ModelConfig(
                 provider_name="mistral",
                 model_id=model_id,
                 cost_per_input_token=None,
@@ -153,7 +181,8 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
             provider_name="nvidia",
         )
         for model_id in nvidia_models:
-            registry[f"nvidia-{model_id.replace('/', '-')}"] = ModelConfig(
+            #registry[f"nvidia-{model_id.replace('/', '-')}"] = ModelConfig(
+            registry[model_id] = ModelConfig(
                 provider_name="nvidia",
                 model_id=model_id,
                 cost_per_input_token=None,
@@ -178,11 +207,13 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
     # Ollama Cloud
     if os.getenv("OLLAMA_API_KEY"):
         ollama_cloud_host = os.getenv("OLLAMA_CLOUD_HOST", "https://api.ollama.com")
-        ollama_cloud_models = fetch_ollama_models(host=ollama_cloud_host, api_key=os.getenv("OLLAMA_API_KEY"))
+        ollama_cloud_models = fetch_ollama_models(mode="cloud", host=ollama_cloud_host, api_key=os.getenv("OLLAMA_API_KEY"))
         for model_id in ollama_cloud_models:
-            registry[f"ollama-cloud-{model_id.replace(':', '-')}"] = ModelConfig(
+            print(f"Ollama cloud model: {model_id['model_id']}")
+            #registry[f"ollama-cloud-{model_id.replace(':', '-')}"] = ModelConfig(
+            registry[model_id["model_id"]] = ModelConfig(
                 provider_name="ollama_cloud",
-                model_id=model_id,
+                model_id=model_id["model_id"],
                 cost_per_input_token=None,
                 cost_per_output_token=None,
                 average_latency_ms=1200,
@@ -191,11 +222,12 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
 
     # Ollama Local
     ollama_local_host = os.getenv("OLLAMA_LOCAL_HOST", "http://localhost:11434")
-    ollama_local_models = fetch_ollama_models(host=ollama_local_host, api_key=None)
+    ollama_local_models = fetch_ollama_models(mode="local", host=ollama_local_host, api_key=None)
     for model_id in ollama_local_models:
-        registry[f"ollama-local-{model_id.replace(':', '-')}"] = ModelConfig(
+        #registry[f"ollama-local-{model_id.replace(':', '-')}"] = ModelConfig(
+        registry[model_id["model_id"]] = ModelConfig(
             provider_name="ollama_local",
-            model_id=model_id,
+            model_id=model_id["model_id"],
             cost_per_input_token=0.0,
             cost_per_output_token=0.0,
             average_latency_ms=800,
@@ -298,6 +330,15 @@ if USE_DYNAMIC_REGISTRY:
 else:
     MODEL_REGISTRY = STATIC_MODEL_REGISTRY
 
+# Generate routing configuration from the registry
+from generate_routing import generate_routing_yaml
+
+if MODEL_REGISTRY:
+    generate_routing_yaml(
+        model_registry=MODEL_REGISTRY,
+        output_file="routing.yaml",
+    )
+    
 # Export both registries for app to use
 __all__ = [
     "ModelConfig",
@@ -362,7 +403,9 @@ def send_request(
             )
 
         messages = []
-        if system_prompt.strip():
+        # NVIDIA classification models don't support system messages
+        # Only add system prompt for non-NVIDIA providers
+        if provider != "nvidia" and system_prompt.strip():
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
@@ -373,6 +416,7 @@ def send_request(
         )
 
         output_text = result.choices[0].message.content or ""
+        print(f"Debug: {provider} model {model} output_text = {repr(output_text)}")
         if result.usage is not None:
             input_tokens = result.usage.prompt_tokens
             output_tokens = result.usage.completion_tokens
@@ -430,6 +474,7 @@ def send_request(
             model=model,
             messages=messages,
             options={"temperature": temperature},
+            stream=False,
         )
 
         output_text = result.message.content or ""

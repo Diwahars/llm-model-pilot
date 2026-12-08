@@ -1,5 +1,6 @@
 .env
 .venv/
+venv/
 
 __pycache__/
 *.pyc
@@ -10,7 +11,12 @@ __pycache__/
 .idea/
 *.swp
 *.swo
+*.joblib
 
 *.log
 modules/1_embeddings/embeddings_similarity_analysis.png
 test.py
+test2.py
+*.ipynb
+*.csv
+*.db
