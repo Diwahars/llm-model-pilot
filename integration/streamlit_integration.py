@@ -1,6 +1,6 @@
 """Integration helpers for the user's existing Streamlit playground."""
 from model_registry import MODEL_REGISTRY, ModelConfig, send_request
-from quality_verifier import run_with_quality_verification
+from quality.quality_verifier import run_with_quality_verification
 
 
 def choose_reference_model(registry: dict, exclude_key: str | None = None):

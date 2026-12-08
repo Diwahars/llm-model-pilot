@@ -5,7 +5,7 @@ import csv
 from pathlib import Path
 from datetime import datetime, timezone
 
-from complex_router import extract_features
+from routing.complex_router import extract_features
 
 FAILURE_PATH = Path(__file__).with_name("routing_failures.csv")
 FIELDS = [

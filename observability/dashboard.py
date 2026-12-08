@@ -3,7 +3,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from observability import load_requests, load_escalations
+from observability.observability import load_requests, load_escalations
 
 
 def render_dashboard():

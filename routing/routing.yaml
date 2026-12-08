@@ -1,0 +1,20 @@
+generated_at: '2026-12-08T09:13:35.794700+00:00'
+routing:
+  tier1_simple:
+    primary: openrouter
+    fallback:
+    - ollama-local
+    - groq-gpt-oss-20b
+    - gpt-4o-mini
+  tier2_moderate:
+    primary: openrouter
+    fallback:
+    - ollama-local
+    - groq-gpt-oss-20b
+    - gpt-4o-mini
+  tier3_complex:
+    primary: groq-gpt-oss-20b
+    fallback:
+    - gemini-3.8-flash
+    - gpt-4o
+    - nvidia/nemotron-3-nano-omni-30b-a3b-reasoning

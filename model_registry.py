@@ -331,12 +331,12 @@ else:
     MODEL_REGISTRY = STATIC_MODEL_REGISTRY
 
 # Generate routing configuration from the registry
-from generate_routing import generate_routing_yaml
+from routing.generate_routing import generate_routing_yaml
 
 if MODEL_REGISTRY:
     generate_routing_yaml(
         model_registry=MODEL_REGISTRY,
-        output_file="routing.yaml",
+        output_file="routing/routing.yaml",
     )
     
 # Export both registries for app to use

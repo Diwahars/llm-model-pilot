@@ -3,12 +3,12 @@ import joblib
 import pandas as pd
 import yaml
 
-from complex_router import FEATURE_COLUMNS, extract_features
+from routing.complex_router import FEATURE_COLUMNS, extract_features
 from model_registry import MODEL_REGISTRY
 
-BASE_DIR = Path(__file__).parent
-MODEL_PATH = BASE_DIR / "complexity_classifier.joblib"
-ROUTING_PATH = BASE_DIR / "routing.yaml"
+BASE_DIR = Path(__file__).parent.parent
+MODEL_PATH = BASE_DIR / "classify" / "complexity_classifier.joblib"
+ROUTING_PATH = BASE_DIR / "routing" / "routing.yaml"
 
 
 def predict_tier(prompt: str) -> str:

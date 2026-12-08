@@ -15,8 +15,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from typing import Any
 
-from observability import log_request, log_escalation
-from feedback import record_routing_failure
+from observability.observability import log_request, log_escalation
+from observability.feedback import record_routing_failure
 
 VERIFY_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="quality-verifier")
 VERIFY_BUDGET_SECONDS = float(os.getenv("VERIFY_BUDGET_SECONDS", "8"))

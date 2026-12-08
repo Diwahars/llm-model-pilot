@@ -11,11 +11,11 @@ from model_registry import (
     build_dynamic_registry,
     STATIC_MODEL_REGISTRY,
 )
-from generate_routing import generate_routing_yaml
-from router import route_prompt
-from streamlit_integration import run_verified_request
-from dashboard import render_dashboard
-from observability import init_db
+from routing.generate_routing import generate_routing_yaml
+from routing.router import route_prompt
+from integration.streamlit_integration import run_verified_request
+from observability.dashboard import render_dashboard
+from observability.observability import init_db
 
 
 # ---------------------------------------------------------
@@ -47,7 +47,7 @@ def refresh_dynamic_registry():
     if registry:
         generated = generate_routing_yaml(
             model_registry=registry,
-            output_file="routing.yaml",
+            output_file="routing/routing.yaml",
         )
         st.session_state["routing_generated"] = True
         st.session_state["generated_routing"] = generated
@@ -60,7 +60,7 @@ def refresh_dynamic_registry():
 
 def load_generated_routing():
     """Read the routing snapshot generated from the current registry."""
-    path = Path("routing.yaml")
+    path = Path("routing/routing.yaml")
     if not path.exists():
         return {}
 
