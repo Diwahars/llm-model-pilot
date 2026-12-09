@@ -1,374 +1,244 @@
-"""Latency-bounded quality verification and escalation.
-
-The primary response is verified against a highest-tier reference model.
-If verification completes within VERIFY_BUDGET_SECONDS and fails, the request
-is re-run on the reference model before the result is shown. If verification
-exceeds the budget, the primary response is returned and the verifier result
-is logged asynchronously when it completes.
-"""
+"""Bounded reference verification with escalation and late asynchronous audits."""
 from __future__ import annotations
-
+import hashlib
 import json
-import os
 import re
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from typing import Any
 
+from quality.quality_config import QUALITY_THRESHOLDS
 from observability.observability import log_request, log_escalation
 from observability.feedback import record_routing_failure
 
-VERIFY_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="quality-verifier")
-VERIFY_BUDGET_SECONDS = float(os.getenv("VERIFY_BUDGET_SECONDS", "8"))
-_PROMPT_BY_HASH = {}
-QUALITY_THRESHOLDS = {
-    "extraction": {"agreement": 0.90},
-    "summarization": {"judge_score": 4.0},
-    "classification": {"agreement": 0.90},
-    "general": {"agreement": 0.75},
-}
+VERIFY_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="quality-verifier")
 
-
-def _parse_json_object(text: str) -> dict:
-    """Best-effort extraction of a JSON object from an LLM response."""
+def _parse_json(text: str) -> dict:
     try:
         value = json.loads(text)
         return value if isinstance(value, dict) else {}
-    except Exception:
-        match = re.search(r"\{.*\}", text, flags=re.S)
+    except (TypeError, json.JSONDecodeError):
+        match = re.search(r"\{.*\}", text or "", flags=re.S)
         if match:
             try:
                 value = json.loads(match.group(0))
                 return value if isinstance(value, dict) else {}
-            except Exception:
+            except json.JSONDecodeError:
                 pass
     return {}
 
-
-def _judge_with_reference(
-    prompt: str,
-    primary_text: str,
-    reference_text: str,
-    request_type: str,
-    required_fields: list[str] | None = None,
-) -> dict[str, Any]:
-    """Compare outputs using deterministic checks where possible and an LLM judge otherwise."""
-    if request_type == "extraction":
-        fields = required_fields or []
-        primary_obj = _parse_json_object(primary_text)
-        reference_obj = _parse_json_object(reference_text)
-        if fields:
-            present = sum(
-                field in primary_obj and primary_obj[field] not in (None, "")
-                for field in fields
-            )
-            agreement = present / len(fields)
-            missing = [
-                field for field in fields
-                if field not in primary_obj or primary_obj[field] in (None, "")
-            ]
-            return {
-                "passed": agreement >= QUALITY_THRESHOLDS["extraction"]["agreement"],
-                "score": round(agreement, 4),
-                "metric": "required_field_coverage",
-                "reason": f"Missing required fields: {missing}" if missing else "Required fields present",
-            }
-        # Without an explicit field list, compare parsed key/value pairs.
-        if primary_obj and reference_obj:
-            keys = set(reference_obj)
-            matched = sum(
-                str(primary_obj.get(k, "")).strip().lower()
-                == str(reference_obj.get(k, "")).strip().lower()
-                for k in keys
-            )
-            agreement = matched / max(len(keys), 1)
-            return {
-                "passed": agreement >= QUALITY_THRESHOLDS["extraction"]["agreement"],
-                "score": round(agreement, 4),
-                "metric": "reference_field_agreement",
-                "reason": "Compared extracted JSON fields",
-            }
-
-    if request_type == "classification":
-        # Compare the cheap model's label to the reference model's label.
-        agreement = float(primary_text.strip().lower() == reference_text.strip().lower())
-        return {
-            "passed": agreement >= QUALITY_THRESHOLDS["classification"]["agreement"],
-            "score": agreement,
-            "metric": "label_agreement",
-            "reason": "Exact normalized label comparison",
-        }
-
-    # Summarization and general responses: ask the reference model to judge.
-    judge_prompt = f"""
-You are a strict quality evaluator. Evaluate the candidate answer against
-the reference answer and the original user request.
-
+def _judge_prompt(prompt: str, candidate: str, reference: str, request_type: str) -> str:
+    return f"""You are a strict evaluator. Evaluate the candidate response against the user request.
+Request type: {request_type}
 User request:
 {prompt}
-
 Candidate answer:
-{primary_text}
+{candidate}
+Independent reference answer:
+{reference}
+Score from 1 to 5 for correctness, completeness, and instruction-following.
+For summarization, also assess factual faithfulness to the supplied source/context.
+A serious factual error or unsupported claim must fail.
+Return JSON only: {{"score": 1-5, "passed": true/false, "reason": "brief reason"}}."""
 
-Reference answer from the higher-tier model:
-{reference_text}
-
-Return ONLY JSON with:
-{{"score": 1-5, "passed": true/false, "reason": "short explanation"}}
-
-Use 5 for excellent, 4 for good enough, 3 for material weaknesses,
-2 for poor, and 1 for unusable. Judge factual coverage, correctness,
-and whether the request was followed. Do not reward verbosity.
-"""
-    # The caller supplies a reference model wrapper separately for judge calls.
-    return {"needs_llm_judge": True, "judge_prompt": judge_prompt}
-
-
-def _verify_job(
-    prompt: str,
-    primary_text: str,
-    reference_config,
-    send_request,
-    request_type: str,
-    required_fields: list[str] | None,
-    system_prompt: str,
-    temperature: float,
-) -> dict[str, Any]:
-    reference = send_request(
-        prompt,
-        reference_config,
-        system_prompt=system_prompt,
-        temperature=temperature,
+def _verify_job(prompt, primary_text, reference_config, send_request,
+                request_type, required_fields, system_prompt, temperature):
+    reference_response = send_request(
+        prompt, reference_config,
+        system_prompt=system_prompt, temperature=temperature,
     )
-    result = _judge_with_reference(
-        prompt, primary_text, reference.output_text,
-        request_type, required_fields,
-    )
-    if result.get("needs_llm_judge"):
-        judge_response = send_request(
-            result["judge_prompt"],
-            reference_config,
-            system_prompt="Return valid JSON only.",
-            temperature=0.0,
-        )
-        judge = _parse_json_object(judge_response.output_text)
-        score = float(judge.get("score", 0))
-        result = {
-            "passed": score >= QUALITY_THRESHOLDS["summarization"]["judge_score"],
-            "score": score,
-            "metric": "llm_judge_score",
-            "reason": str(judge.get("reason", "No judge explanation returned")),
-            "reference_output": reference.output_text,
-            "reference_cost": reference.cost,
+    reference_text = reference_response.output_text or ""
+    threshold = QUALITY_THRESHOLDS[request_type]["minimum_score"]
+
+    if request_type == "extraction":
+        candidate = _parse_json(primary_text)
+        fields = required_fields or []
+        if not fields:
+            raise ValueError("Extraction verification requires required_fields.")
+        missing = [f for f in fields if f not in candidate or candidate[f] in (None, "")]
+        score = (len(fields) - len(missing)) / len(fields)
+        return {
+            "passed": not missing, "score": score,
+            "metric": "required_field_coverage",
+            "reason": f"Missing required fields: {missing}" if missing else "All required fields present.",
+            "reference_response": reference_response,
         }
-    else:
-        result["reference_output"] = reference.output_text
-        result["reference_cost"] = reference.cost
-    return result
 
+    if request_type == "classification":
+        def norm(value):
+            return re.sub(r"\s+", " ", (value or "").strip().casefold())
+        score = float(norm(primary_text) == norm(reference_text))
+        return {
+            "passed": score == 1.0, "score": score,
+            "metric": "exact_label_match",
+            "reason": "Candidate label matches reference." if score else "Candidate label differs from reference.",
+            "reference_response": reference_response,
+        }
 
-def _async_audit_callback(
-    future,
-    *,
-    prompt_hash: str,
-    tier: str,
-    primary_key: str,
-    request_type: str,
-):
+    judge = send_request(
+        _judge_prompt(prompt, primary_text, reference_text, request_type),
+        reference_config,
+        system_prompt="Return valid JSON only. Do not add markdown fences.",
+        temperature=0.0,
+    )
+    payload = _parse_json(judge.output_text)
     try:
-        verification = future.result()
+        score = float(payload.get("score", 0))
+    except (TypeError, ValueError):
+        score = 0.0
+    score = max(0.0, min(5.0, score))
+    passed = bool(payload.get("passed", score >= threshold)) and score >= threshold
+    return {
+        "passed": passed, "score": score,
+        "metric": "llm_judge_score",
+        "reason": str(payload.get("reason", "Judge did not provide a reason.")),
+        "reference_response": reference_response,
+        "judge_response": judge,
+    }
+
+def _audit_late_result(future, *, request_id, prompt_hash, tier, primary_key, request_type, prompt):
+    """Persist late verifier outcome as a separate audit row; cannot change an already returned answer."""
+    try:
+        result = future.result()
+        ref = result.get("reference_response")
         log_request(
-            prompt_hash=prompt_hash,
-            complexity_tier=tier,
-            routed_model=primary_key,
-            cost=None,
-            input_tokens=None,
-            output_tokens=None,
-            latency_ms=None,
-            quality_score=verification.get("score"),
-            escalated=False,
-            request_type=request_type,
-            verification_passed=verification.get("passed"),
-            verification_reason=verification.get("reason"),
+            request_id=request_id, prompt_hash=prompt_hash,
+            complexity_tier=tier, routed_model=primary_key,
+            final_model=primary_key, request_type=request_type,
+            cost=None, input_tokens=None, output_tokens=None, latency_ms=None,
+            quality_score=result.get("score"), escalated=False,
+            verification_passed=result.get("passed"),
+            verification_reason=result.get("reason"),
+            verification_status="late_audit",
         )
-        if not verification.get("passed"):
+        if not result.get("passed"):
             record_routing_failure(
-                prompt_hash=prompt_hash,
-                complexity_tier=tier,
-                request_type=request_type,
-                model=primary_key,
-                reason=verification.get("reason", "Verifier disagreement"),
-                prompt=_PROMPT_BY_HASH.get(prompt_hash),
+                prompt_hash=prompt_hash, complexity_tier=tier,
+                request_type=request_type, model=primary_key,
+                reason=result.get("reason", "Verifier failure"), prompt=prompt,
             )
     except Exception as exc:
         log_request(
-            prompt_hash=prompt_hash,
-            complexity_tier=tier,
-            routed_model=primary_key,
-            cost=None,
-            input_tokens=None,
-            output_tokens=None,
-            latency_ms=None,
-            quality_score=None,
-            escalated=False,
-            request_type=request_type,
+            request_id=request_id, prompt_hash=prompt_hash,
+            complexity_tier=tier, routed_model=primary_key,
+            final_model=primary_key, request_type=request_type,
+            cost=None, input_tokens=None, output_tokens=None, latency_ms=None,
+            quality_score=None, escalated=False,
             verification_passed=None,
-            verification_reason=f"Verifier error: {exc}",
+            verification_reason=f"Late verifier error: {exc}",
+            verification_status="error",
         )
 
-
 def run_with_quality_verification(
-    *,
-    prompt: str,
-    primary_key: str,
-    primary_config,
-    reference_key: str,
-    reference_config,
-    send_request,
-    complexity_tier: str,
-    request_type: str = "general",
-    required_fields: list[str] | None = None,
-    system_prompt: str = "",
-    temperature: float = 0.7,
-    verify_budget_seconds: float = VERIFY_BUDGET_SECONDS,
+    *, prompt: str, primary_key: str, primary_config, reference_key: str,
+    reference_config, send_request, complexity_tier: str,
+    request_type: str = "general", required_fields: list[str] | None = None,
+    system_prompt: str = "", temperature: float = 0.7,
+    verify_budget_seconds: float = 8.0,
 ):
-    """Run primary, verify within budget, and escalate on a verified failure."""
-    import hashlib
+    if request_type not in QUALITY_THRESHOLDS:
+        raise ValueError(f"Unsupported request_type: {request_type}")
+    if request_type == "extraction" and not required_fields:
+        raise ValueError("Provide required_fields for extraction verification.")
 
+    request_id = str(uuid.uuid4())
     prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    start = time.perf_counter()
     primary = send_request(
         prompt, primary_config,
-        system_prompt=system_prompt,
-        temperature=temperature,
+        system_prompt=system_prompt, temperature=temperature,
     )
+    primary_elapsed = time.perf_counter() - start
 
-    started = time.perf_counter()
-    _PROMPT_BY_HASH[prompt_hash] = prompt
     future = VERIFY_POOL.submit(
-        _verify_job,
-        prompt,
-        primary.output_text,
-        reference_config,
-        send_request,
-        request_type,
-        required_fields,
-        system_prompt,
-        temperature,
+        _verify_job, prompt, primary.output_text, reference_config,
+        send_request, request_type, required_fields, system_prompt, temperature,
     )
-
     try:
         verification = future.result(timeout=max(0.1, verify_budget_seconds))
     except TimeoutError:
-        # The answer can be shown now. The late verifier still audits it and
-        # records failures, but cannot replace a response already shown.
-        future.add_done_callback(
-            lambda f: _async_audit_callback(
-                f,
-                prompt_hash=prompt_hash,
-                tier=complexity_tier,
-                primary_key=primary_key,
-                request_type=request_type,
-            )
-        )
+        future.add_done_callback(lambda f: _audit_late_result(
+            f, request_id=request_id, prompt_hash=prompt_hash,
+            tier=complexity_tier, primary_key=primary_key,
+            request_type=request_type, prompt=prompt,
+        ))
         log_request(
-            prompt_hash=prompt_hash,
-            complexity_tier=complexity_tier,
-            routed_model=primary_key,
-            cost=primary.cost,
-            input_tokens=primary.input_tokens,
-            output_tokens=primary.output_tokens,
-            latency_ms=primary.latency_ms,
-            quality_score=None,
-            escalated=False,
-            request_type=request_type,
-            verification_passed=None,
-            verification_reason="Verification exceeded latency budget; background audit pending",
+            request_id=request_id, prompt_hash=prompt_hash,
+            complexity_tier=complexity_tier, routed_model=primary_key,
+            final_model=primary_key, request_type=request_type,
+            cost=primary.cost, input_tokens=primary.input_tokens,
+            output_tokens=primary.output_tokens, latency_ms=primary.latency_ms,
+            quality_score=None, escalated=False, verification_passed=None,
+            verification_reason="Verification exceeded budget; late audit pending.",
+            verification_status="pending",
         )
         return primary, {
-            "status": "pending",
-            "score": None,
-            "reason": "Verifier exceeded latency budget; primary answer returned.",
-            "escalated": False,
+            "status": "pending", "score": None,
+            "reason": "Primary response returned; verifier continues in background. A late result cannot replace this response.",
+            "escalated": False, "request_id": request_id,
         }
 
-    verify_latency_ms = (time.perf_counter() - started) * 1000
-    if verification.get("passed"):
+    reference = verification["reference_response"]
+    verification_cost = reference.cost or 0.0
+    if verification.get("judge_response") is not None:
+        verification_cost += verification["judge_response"].cost or 0.0
+
+    if verification["passed"]:
+        actual_cost = None if primary.cost is None else primary.cost + verification_cost
         log_request(
-            prompt_hash=prompt_hash,
-            complexity_tier=complexity_tier,
-            routed_model=primary_key,
-            cost=primary.cost,
-            input_tokens=primary.input_tokens,
-            output_tokens=primary.output_tokens,
-            latency_ms=primary.latency_ms,
-            quality_score=verification.get("score"),
-            escalated=False,
-            request_type=request_type,
-            verification_passed=True,
-            verification_reason=verification.get("reason"),
+            request_id=request_id, prompt_hash=prompt_hash,
+            complexity_tier=complexity_tier, routed_model=primary_key,
+            final_model=primary_key, request_type=request_type,
+            cost=actual_cost, input_tokens=primary.input_tokens,
+            output_tokens=primary.output_tokens, latency_ms=primary.latency_ms,
+            quality_score=verification["score"], escalated=False,
+            verification_passed=True, verification_reason=verification["reason"],
+            verification_status="passed",
         )
         return primary, {
-            "status": "passed",
-            "score": verification.get("score"),
-            "reason": verification.get("reason"),
-            "escalated": False,
-            "verification_latency_ms": round(verify_latency_ms, 2),
+            "status": "passed", "score": verification["score"],
+            "reason": verification["reason"], "escalated": False,
+            "request_id": request_id, "verification_cost": verification_cost,
         }
 
-    # Verification failed within the budget: escalate and return the
-    # reference model's response instead of the lower-tier response.
-    escalated = send_request(
-        prompt,
-        reference_config,
-        system_prompt=system_prompt,
-        temperature=temperature,
-    )
+    # Reuse the reference output already generated by the verifier; do not call it twice.
+    escalated = reference
     cost_delta = (
-        escalated.cost - primary.cost
-        if escalated.cost is not None and primary.cost is not None
-        else None
+        (escalated.cost or 0.0) - (primary.cost or 0.0)
+        if primary.cost is not None and escalated.cost is not None else None
     )
-    quality_gap = verification.get("score")
+    quality_gap = verification["score"]
     log_escalation(
-        prompt_hash=prompt_hash,
-        complexity_tier=complexity_tier,
-        original_model=primary_key,
-        escalated_model=reference_key,
-        cost_delta=cost_delta,
-        quality_gap=quality_gap,
-        original_cost=primary.cost,
+        request_id=request_id, prompt_hash=prompt_hash,
+        complexity_tier=complexity_tier, original_model=primary_key,
+        escalated_model=reference_key, cost_delta=cost_delta,
+        quality_gap=quality_gap, original_cost=primary.cost,
         escalated_cost=escalated.cost,
     )
+    total_cost = (
+        primary.cost + verification_cost
+        if primary.cost is not None else None
+    )
     log_request(
-        prompt_hash=prompt_hash,
-        complexity_tier=complexity_tier,
-        routed_model=primary_key,
-        cost=(
-            primary.cost + escalated.cost
-            if primary.cost is not None and escalated.cost is not None
-            else None
-        ),
-        latency_ms=primary.latency_ms + escalated.latency_ms,
-        quality_score=quality_gap,
-        escalated=True,
-        request_type=request_type,
-        verification_passed=False,
-        verification_reason=verification.get("reason"),
+        request_id=request_id, prompt_hash=prompt_hash,
+        complexity_tier=complexity_tier, routed_model=primary_key,
+        final_model=reference_key, request_type=request_type,
+        cost=total_cost, input_tokens=primary.input_tokens,
+        output_tokens=primary.output_tokens,
+        latency_ms=(time.perf_counter() - start) * 1000,
+        quality_score=quality_gap, escalated=True,
+        verification_passed=False, verification_reason=verification["reason"],
+        verification_status="failed_escalated",
     )
     record_routing_failure(
-        prompt_hash=prompt_hash,
-        complexity_tier=complexity_tier,
-        request_type=request_type,
-        model=primary_key,
-        reason=verification.get("reason", "Quality threshold failed"),
-        prompt=prompt,
+        prompt_hash=prompt_hash, complexity_tier=complexity_tier,
+        request_type=request_type, model=primary_key,
+        reason=verification["reason"], prompt=prompt,
     )
     return escalated, {
-        "status": "failed_escalated",
-        "score": quality_gap,
-        "reason": verification.get("reason"),
-        "escalated": True,
-        "original_model": primary_key,
-        "escalated_model": reference_key,
-        "cost_delta": cost_delta,
+        "status": "failed_escalated", "score": quality_gap,
+        "reason": verification["reason"], "escalated": True,
+        "original_model": primary_key, "escalated_model": reference_key,
+        "cost_delta": cost_delta, "request_id": request_id,
     }

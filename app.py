@@ -15,7 +15,7 @@ from routing.generate_routing import generate_routing_yaml
 from routing.router import route_prompt
 from integration.streamlit_integration import run_verified_request
 from observability.dashboard import render_dashboard
-from observability.observability import init_db
+from observability.observability import init_db, log_request
 
 
 # ---------------------------------------------------------
@@ -77,7 +77,7 @@ def resolve_auto_route(prompt_text, registry):
     Use classifier for tier prediction, then resolve the model key against
     the currently active registry and its freshly generated routing YAML.
     """
-    prediction = route_prompt(prompt_text)
+    prediction = route_prompt(prompt_text, model_registry=registry)
     tier = prediction.get("tier")
 
     routing = load_generated_routing()
@@ -147,6 +147,11 @@ if use_dynamic:
                 st.error(f"Refresh failed: {exc}")
 else:
     MODEL_REGISTRY = STATIC_MODEL_REGISTRY
+    if MODEL_REGISTRY:
+        generate_routing_yaml(
+            model_registry=MODEL_REGISTRY,
+            output_file="routing/routing.yaml",
+        )
     st.info("📋 Using static model registry")
 
 
@@ -339,11 +344,20 @@ def execute_one(
         system_prompt=system_prompt,
         temperature=temperature,
     )
+    import hashlib
+    log_request(
+        prompt_hash=hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
+        complexity_tier=tier, routed_model=model_key, final_model=model_key,
+        request_type=request_type, cost=result.cost,
+        input_tokens=result.input_tokens, output_tokens=result.output_tokens,
+        latency_ms=result.latency_ms, quality_score=None, escalated=False,
+        verification_passed=None,
+        verification_reason="Quality verification disabled.",
+        verification_status="not_run",
+    )
     return result, {
-        "status": "not_run",
-        "score": None,
-        "reason": "Quality verification disabled.",
-        "escalated": False,
+        "status": "not_run", "score": None,
+        "reason": "Quality verification disabled.", "escalated": False,
     }
 
 
@@ -437,7 +451,6 @@ if run_button:
         results = {}
         progress = st.progress(0)
         status = st.empty()
-        print(f"Running models: {selected_models}, tier: {tier}, name: {name}, prompt: {prompt}")
         def run_one(name):
             return execute_one(name, tier, MODEL_REGISTRY, prompt)
 

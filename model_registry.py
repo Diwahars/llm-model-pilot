@@ -128,7 +128,7 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
         )
         for model_id in groq_models:
             #registry[f"groq-{model_id.replace('/', '-')}"] = ModelConfig(
-            registry[model_id] = ModelConfig(
+            registry["groq-" + model_id.replace("/", "-")] = ModelConfig(
                 provider_name="groq",
                 model_id=model_id,
                 cost_per_input_token=None,
@@ -146,7 +146,7 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
         )
         for model_id in openrouter_models:
             #registry[f"openrouter-{model_id.replace('/', '-')}"] = ModelConfig(
-            registry[model_id] = ModelConfig(
+            registry["openrouter-" + model_id.replace("/", "-")] = ModelConfig(
                 provider_name="openrouter",
                 model_id=model_id,
                 cost_per_input_token=None,
@@ -164,7 +164,7 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
         )
         for model_id in mistral_models:
             #registry[f"mistral-{model_id.replace('/', '-')}"] = ModelConfig(
-            registry[model_id] = ModelConfig(
+            registry["mistral-" + model_id.replace("/", "-")] = ModelConfig(
                 provider_name="mistral",
                 model_id=model_id,
                 cost_per_input_token=None,
@@ -182,7 +182,7 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
         )
         for model_id in nvidia_models:
             #registry[f"nvidia-{model_id.replace('/', '-')}"] = ModelConfig(
-            registry[model_id] = ModelConfig(
+            registry["nvidia-" + model_id.replace("/", "-")] = ModelConfig(
                 provider_name="nvidia",
                 model_id=model_id,
                 cost_per_input_token=None,
@@ -211,7 +211,7 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
         for model_id in ollama_cloud_models:
             print(f"Ollama cloud model: {model_id['model_id']}")
             #registry[f"ollama-cloud-{model_id.replace(':', '-')}"] = ModelConfig(
-            registry[model_id["model_id"]] = ModelConfig(
+            registry["ollama-cloud-" + model_id["model_id"].replace(":", "-")] = ModelConfig(
                 provider_name="ollama_cloud",
                 model_id=model_id["model_id"],
                 cost_per_input_token=None,
@@ -225,7 +225,7 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
     ollama_local_models = fetch_ollama_models(mode="local", host=ollama_local_host, api_key=None)
     for model_id in ollama_local_models:
         #registry[f"ollama-local-{model_id.replace(':', '-')}"] = ModelConfig(
-        registry[model_id["model_id"]] = ModelConfig(
+        registry["ollama-local-" + model_id["model_id"].replace(":", "-")] = ModelConfig(
             provider_name="ollama_local",
             model_id=model_id["model_id"],
             cost_per_input_token=0.0,
@@ -330,15 +330,6 @@ if USE_DYNAMIC_REGISTRY:
 else:
     MODEL_REGISTRY = STATIC_MODEL_REGISTRY
 
-# Generate routing configuration from the registry
-from routing.generate_routing import generate_routing_yaml
-
-if MODEL_REGISTRY:
-    generate_routing_yaml(
-        model_registry=MODEL_REGISTRY,
-        output_file="routing/routing.yaml",
-    )
-    
 # Export both registries for app to use
 __all__ = [
     "ModelConfig",
@@ -416,7 +407,6 @@ def send_request(
         )
 
         output_text = result.choices[0].message.content or ""
-        print(f"Debug: {provider} model {model} output_text = {repr(output_text)}")
         if result.usage is not None:
             input_tokens = result.usage.prompt_tokens
             output_tokens = result.usage.completion_tokens

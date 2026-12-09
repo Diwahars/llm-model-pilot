@@ -1,23 +1,10 @@
 # Weekly classifier retraining
 
-The application appends verifier failures to `routing_failures.csv` only when
-the original prompt is supplied to `record_routing_failure`. The training script
-combines those labeled failures with `labeled_prompts.csv`.
+1. Review `data/routing_failures.csv`.
+2. For each useful example, set `human_reviewed=true` and set `corrected_tier` to a validated tier:
+   `tier1_simple`, `tier2_moderate`, or `tier3_complex`.
+3. Run `python classify/classifier.py` from the project root.
+4. Review held-out accuracy and per-class precision/recall before promoting the artifact.
+5. Keep `complexity_classifier.previous.joblib` so rollback is possible.
 
-Run manually:
-
-```bash
-python classify/classifier.py
-```
-
-For weekly scheduling, use Windows Task Scheduler or cron. Example cron entry
-(run every Monday at 02:00; adjust the project path and virtualenv):
-
-```cron
-0 2 * * 1 cd /path/to/project && .venv/bin/python classify/classifier.py >> retrain.log 2>&1
-```
-
-Important: a routing failure is not automatically a new ground-truth complexity
-label. This starter labels it with the original predicted tier so it can be
-reviewed and used as feedback. For reliable retraining, have a human confirm
-the corrected tier or store an independently validated label before training.
+A verifier failure is not automatically a complexity-label error. Unreviewed failures are deliberately excluded from training.
