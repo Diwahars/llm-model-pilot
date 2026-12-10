@@ -5,7 +5,7 @@ import uuid
 from pathlib import Path
 from datetime import datetime, timezone
 
-DB_PATH = Path(__file__).with_name("llm_observability.db")
+DB_PATH = Path(__import__("os").getenv("AUTOPILOT_DB_PATH", str(Path(__file__).with_name("llm_observability.db"))))
 
 REQUEST_COLUMNS = {
     "request_id": "TEXT",
@@ -30,6 +30,7 @@ def _connect():
 def init_db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with _connect() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("""
         CREATE TABLE IF NOT EXISTS requests (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

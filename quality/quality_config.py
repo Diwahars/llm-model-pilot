@@ -5,4 +5,4 @@ QUALITY_THRESHOLDS = {
     "general": {"method": "llm_judge", "minimum_score": 4.0},
 }
 
-REFERENCE_MODEL_KEY = "openai-gpt-4o"
+REFERENCE_MODEL_KEY = "gpt-4o"

@@ -114,6 +114,7 @@ class SendRequestSettingsTests(unittest.TestCase):
                             model="test-model",
                             messages=expected_messages,
                             options={"temperature": 0.3},
+                            stream=False,
                         )
 
 

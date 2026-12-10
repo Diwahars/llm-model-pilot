@@ -207,7 +207,11 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
     # Ollama Cloud
     if os.getenv("OLLAMA_API_KEY"):
         ollama_cloud_host = os.getenv("OLLAMA_CLOUD_HOST", "https://api.ollama.com")
-        ollama_cloud_models = fetch_ollama_models(mode="cloud", host=ollama_cloud_host, api_key=os.getenv("OLLAMA_API_KEY"))
+        try:
+            ollama_cloud_models = fetch_ollama_models(mode="cloud", host=ollama_cloud_host, api_key=os.getenv("OLLAMA_API_KEY"))
+        except Exception as exc:
+            print(f"Ollama Cloud model discovery failed: {exc}")
+            ollama_cloud_models = []
         for model_id in ollama_cloud_models:
             print(f"Ollama cloud model: {model_id['model_id']}")
             #registry[f"ollama-cloud-{model_id.replace(':', '-')}"] = ModelConfig(
@@ -222,7 +226,11 @@ def build_dynamic_registry() -> dict[str, ModelConfig]:
 
     # Ollama Local
     ollama_local_host = os.getenv("OLLAMA_LOCAL_HOST", "http://localhost:11434")
-    ollama_local_models = fetch_ollama_models(mode="local", host=ollama_local_host, api_key=None)
+    try:
+        ollama_local_models = fetch_ollama_models(mode="local", host=ollama_local_host, api_key=None)
+    except Exception as exc:
+        print(f"Ollama Local model discovery failed: {exc}")
+        ollama_local_models = []
     for model_id in ollama_local_models:
         #registry[f"ollama-local-{model_id.replace(':', '-')}"] = ModelConfig(
         registry["ollama-local-" + model_id["model_id"].replace(":", "-")] = ModelConfig(
@@ -356,6 +364,7 @@ def send_request(
     model_config: ModelConfig,
     system_prompt: str = "",
     temperature: float = 0.7,
+    max_tokens: int | None = None,
 ) -> Response:
     """Send a prompt to any registered provider."""
 
@@ -404,6 +413,7 @@ def send_request(
             model=model,
             messages=messages,
             temperature=temperature,
+            **({"max_tokens": max_tokens} if max_tokens is not None else {}),
         )
 
         output_text = result.choices[0].message.content or ""
@@ -420,7 +430,7 @@ def send_request(
             model=model,
             contents=prompt,
             config=types.GenerateContentConfig(
-                max_output_tokens=1024,
+                max_output_tokens=max_tokens or 1024,
                 system_instruction=system_prompt.strip() or None,
                 temperature=temperature,
             ),
@@ -463,7 +473,7 @@ def send_request(
         result = client.chat(
             model=model,
             messages=messages,
-            options={"temperature": temperature},
+            options={"temperature": temperature, **({"num_predict": max_tokens} if max_tokens is not None else {})},
             stream=False,
         )
 
